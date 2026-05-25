@@ -1,0 +1,599 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no" />
+<title>NeowsLair · Asteroids</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; width: 100%;
+    background: #05060d;
+    color: #cde7ff;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    overflow: hidden;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-user-select: none; user-select: none;
+    overscroll-behavior: none;
+  }
+  #stage { position: fixed; inset: 0; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  .hud {
+    position: absolute; top: 12px; left: 14px; right: 14px;
+    display: flex; justify-content: space-between; align-items: flex-start;
+    pointer-events: none; font-size: 14px; letter-spacing: 1px;
+    text-shadow: 0 0 6px rgba(80,160,255,0.6);
+  }
+  .hud .right { text-align: right; }
+  .title {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; text-align: center;
+    pointer-events: auto; padding: 24px;
+    background: radial-gradient(circle at 50% 40%, rgba(20,40,90,0.55), rgba(0,0,0,0.85) 70%);
+  }
+  .title h1 {
+    margin: 0 0 6px; font-size: clamp(36px, 8vw, 72px);
+    letter-spacing: 8px; color: #fff;
+    text-shadow: 0 0 12px #4aa6ff, 0 0 32px #1a4a99;
+  }
+  .title p { margin: 4px 0; opacity: 0.85; font-size: 14px; line-height: 1.5; }
+  .title .btn {
+    margin-top: 22px; padding: 14px 28px; font: inherit; font-size: 16px;
+    letter-spacing: 3px; color: #cde7ff; background: transparent;
+    border: 1px solid #4aa6ff; border-radius: 4px; cursor: pointer;
+    box-shadow: 0 0 16px rgba(74,166,255,0.4) inset, 0 0 16px rgba(74,166,255,0.3);
+  }
+  .title .btn:active { transform: translateY(1px); }
+  .hidden { display: none !important; }
+  .legend { margin-top: 18px; opacity: 0.6; font-size: 12px; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="game"></canvas>
+  <div class="hud">
+    <div>SCORE <span id="score">0</span></div>
+    <div class="right">SHIPS <span id="lives">3</span> · WAVE <span id="wave">1</span></div>
+  </div>
+  <div id="title" class="title">
+    <h1>NEOWS</h1>
+    <p>Near-Earth Objects are inbound.</p>
+    <p>Blast them before they blast you.</p>
+    <button id="start" class="btn">LAUNCH</button>
+    <div class="legend">
+      Desktop: ←/→ rotate · ↑ thrust · SPACE fire · H hyperspace<br>
+      Touch: left half steers, right half thrusts · tap to fire · two-finger tap = hyperspace
+    </div>
+  </div>
+</div>
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const scoreEl = document.getElementById('score');
+  const livesEl = document.getElementById('lives');
+  const waveEl = document.getElementById('wave');
+  const titleEl = document.getElementById('title');
+  const startBtn = document.getElementById('start');
+
+  let W = 0, H = 0, DPR = 1;
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.floor(W * DPR);
+    canvas.height = Math.floor(H * DPR);
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ── State ──────────────────────────────────────────────────────────
+  const state = {
+    running: false,
+    score: 0,
+    lives: 3,
+    wave: 1,
+    ship: null,
+    bullets: [],
+    asteroids: [],
+    particles: [],
+    stars: [],
+    ufo: null,
+    ufoCooldown: 1800,
+    invuln: 0,
+    respawning: 0,
+  };
+
+  // ── Helpers ────────────────────────────────────────────────────────
+  const TAU = Math.PI * 2;
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const wrap = (v, max) => (v < 0 ? v + max : v >= max ? v - max : v);
+  function wrapPos(o) { o.x = wrap(o.x, W); o.y = wrap(o.y, H); }
+  function dist2(ax, ay, bx, by) { const dx = ax - bx, dy = ay - by; return dx*dx + dy*dy; }
+
+  function makeStars() {
+    state.stars = [];
+    const n = Math.floor((W * H) / 6000);
+    for (let i = 0; i < n; i++) {
+      state.stars.push({
+        x: Math.random() * W,
+        y: Math.random() * H,
+        r: Math.random() * 1.2 + 0.2,
+        tw: Math.random() * TAU,
+        sp: rand(0.5, 2.5),
+      });
+    }
+  }
+  makeStars();
+  window.addEventListener('resize', makeStars);
+
+  function spawnShip() {
+    state.ship = {
+      x: W / 2, y: H / 2, vx: 0, vy: 0,
+      a: -Math.PI / 2, thrust: false,
+    };
+    state.invuln = 120;
+    state.respawning = 0;
+  }
+
+  function spawnWave(n) {
+    state.asteroids = [];
+    for (let i = 0; i < n; i++) {
+      // spawn on edge, away from ship
+      let x, y;
+      do {
+        x = Math.random() * W; y = Math.random() * H;
+      } while (state.ship && dist2(x, y, state.ship.x, state.ship.y) < 200*200);
+      state.asteroids.push(makeAsteroid(x, y, 3));
+    }
+  }
+
+  function makeAsteroid(x, y, size) {
+    const speed = rand(20, 50) + state.wave * 4;
+    const a = Math.random() * TAU;
+    const verts = 9 + Math.floor(Math.random() * 5);
+    const shape = [];
+    for (let i = 0; i < verts; i++) {
+      shape.push(rand(0.75, 1.15));
+    }
+    return {
+      x, y,
+      vx: Math.cos(a) * speed / size,
+      vy: Math.sin(a) * speed / size,
+      size, // 3 big, 2 med, 1 small
+      r: size === 3 ? 44 : size === 2 ? 26 : 14,
+      a: Math.random() * TAU,
+      av: rand(-0.6, 0.6),
+      shape,
+    };
+  }
+
+  function spawnUFO() {
+    const fromLeft = Math.random() < 0.5;
+    state.ufo = {
+      x: fromLeft ? -30 : W + 30,
+      y: rand(40, H - 40),
+      vx: (fromLeft ? 1 : -1) * rand(60, 110),
+      vy: 0,
+      r: 16,
+      fire: 1.2,
+      zig: 0,
+    };
+  }
+
+  function explode(x, y, color, count) {
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * TAU;
+      const s = rand(40, 180);
+      state.particles.push({
+        x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+        life: rand(0.4, 1.0), age: 0, color,
+      });
+    }
+  }
+
+  function hyperspace() {
+    if (!state.ship) return;
+    explode(state.ship.x, state.ship.y, '#7bd3ff', 14);
+    state.ship.x = rand(40, W - 40);
+    state.ship.y = rand(40, H - 40);
+    state.ship.vx *= 0.2; state.ship.vy *= 0.2;
+    state.invuln = 60;
+  }
+
+  function fire() {
+    if (!state.ship || state.respawning) return;
+    if (state.bullets.length >= 5) return;
+    const s = state.ship;
+    state.bullets.push({
+      x: s.x + Math.cos(s.a) * 14,
+      y: s.y + Math.sin(s.a) * 14,
+      vx: Math.cos(s.a) * 520 + s.vx,
+      vy: Math.sin(s.a) * 520 + s.vy,
+      life: 0.9, age: 0, friendly: true,
+    });
+  }
+
+  // ── Input ──────────────────────────────────────────────────────────
+  const keys = {};
+  window.addEventListener('keydown', e => {
+    if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
+    keys[e.key.toLowerCase()] = true;
+    if (e.key === ' ') fire();
+    if (e.key.toLowerCase() === 'h') hyperspace();
+  });
+  window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+
+  // Touch: left half = steering pad, right half = thrust + fire
+  const touches = { steer: null, thrust: null };
+  let steerAngle = null;
+  let thrustHeld = false;
+
+  function touchStart(e) {
+    if (!state.running) return;
+    e.preventDefault();
+    for (const t of e.changedTouches) {
+      if (t.clientX < W / 2) {
+        touches.steer = t.identifier;
+        steerAngle = Math.atan2(t.clientY - H/2, t.clientX - W/4);
+      } else {
+        if (touches.thrust == null) {
+          touches.thrust = t.identifier;
+          thrustHeld = true;
+          fire();
+        }
+      }
+    }
+    if (e.touches.length >= 2 && Date.now() - lastTwoFinger > 600) {
+      lastTwoFinger = Date.now();
+      hyperspace();
+    }
+  }
+  let lastTwoFinger = 0;
+  function touchMove(e) {
+    if (!state.running) return;
+    e.preventDefault();
+    for (const t of e.changedTouches) {
+      if (t.identifier === touches.steer) {
+        steerAngle = Math.atan2(t.clientY - H/2, t.clientX - W/4);
+      }
+    }
+  }
+  function touchEnd(e) {
+    e.preventDefault();
+    for (const t of e.changedTouches) {
+      if (t.identifier === touches.steer) { touches.steer = null; steerAngle = null; }
+      if (t.identifier === touches.thrust) { touches.thrust = null; thrustHeld = false; }
+    }
+  }
+  canvas.addEventListener('touchstart', touchStart, { passive: false });
+  canvas.addEventListener('touchmove', touchMove, { passive: false });
+  canvas.addEventListener('touchend', touchEnd, { passive: false });
+  canvas.addEventListener('touchcancel', touchEnd, { passive: false });
+
+  // mouse fallback: click to fire
+  canvas.addEventListener('mousedown', () => { if (state.running) fire(); });
+
+  // ── Loop ───────────────────────────────────────────────────────────
+  let last = performance.now();
+  function tick(now) {
+    const dt = Math.min((now - last) / 1000, 0.05);
+    last = now;
+    if (state.running) update(dt);
+    draw();
+    requestAnimationFrame(tick);
+  }
+
+  function update(dt) {
+    // ship
+    if (state.respawning > 0) {
+      state.respawning -= dt;
+      if (state.respawning <= 0) spawnShip();
+    }
+    const s = state.ship;
+    if (s) {
+      let rotating = 0;
+      if (keys['arrowleft'] || keys['a']) rotating -= 1;
+      if (keys['arrowright'] || keys['d']) rotating += 1;
+      s.a += rotating * 3.4 * dt;
+
+      // touch steer: rotate toward target angle
+      if (steerAngle != null) {
+        let diff = steerAngle - s.a;
+        while (diff > Math.PI) diff -= TAU;
+        while (diff < -Math.PI) diff += TAU;
+        const max = 3.8 * dt;
+        s.a += Math.max(-max, Math.min(max, diff));
+      }
+
+      const thrusting = keys['arrowup'] || keys['w'] || thrustHeld;
+      s.thrust = thrusting;
+      if (thrusting) {
+        s.vx += Math.cos(s.a) * 260 * dt;
+        s.vy += Math.sin(s.a) * 260 * dt;
+        // exhaust particles
+        if (Math.random() < 0.7) {
+          const ea = s.a + Math.PI + rand(-0.3, 0.3);
+          state.particles.push({
+            x: s.x + Math.cos(s.a + Math.PI) * 10,
+            y: s.y + Math.sin(s.a + Math.PI) * 10,
+            vx: Math.cos(ea) * 120 + s.vx * 0.5,
+            vy: Math.sin(ea) * 120 + s.vy * 0.5,
+            life: 0.35, age: 0, color: '#ffb070',
+          });
+        }
+      }
+      // friction
+      s.vx *= 0.992; s.vy *= 0.992;
+      s.x += s.vx * dt; s.y += s.vy * dt;
+      wrapPos(s);
+      if (state.invuln > 0) state.invuln--;
+    }
+
+    // bullets
+    for (const b of state.bullets) {
+      b.x += b.vx * dt; b.y += b.vy * dt; b.age += dt;
+      wrapPos(b);
+    }
+    state.bullets = state.bullets.filter(b => b.age < b.life);
+
+    // asteroids
+    for (const a of state.asteroids) {
+      a.x += a.vx * dt; a.y += a.vy * dt; a.a += a.av * dt;
+      wrapPos(a);
+    }
+
+    // ufo
+    state.ufoCooldown -= dt * 60;
+    if (state.ufoCooldown <= 0 && !state.ufo) {
+      spawnUFO();
+      state.ufoCooldown = rand(900, 1800);
+    }
+    if (state.ufo) {
+      const u = state.ufo;
+      u.zig += dt;
+      u.y += Math.sin(u.zig * 2) * 30 * dt;
+      u.x += u.vx * dt;
+      u.fire -= dt;
+      if (u.fire <= 0 && s) {
+        const ang = Math.atan2(s.y - u.y, s.x - u.x) + rand(-0.25, 0.25);
+        state.bullets.push({
+          x: u.x, y: u.y,
+          vx: Math.cos(ang) * 320, vy: Math.sin(ang) * 320,
+          life: 1.4, age: 0, friendly: false,
+        });
+        u.fire = rand(1.0, 1.8);
+      }
+      if (u.x < -60 || u.x > W + 60) state.ufo = null;
+    }
+
+    // particles
+    for (const p of state.particles) {
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      p.vx *= 0.96; p.vy *= 0.96;
+      p.age += dt;
+    }
+    state.particles = state.particles.filter(p => p.age < p.life);
+
+    // collisions: bullets vs asteroids
+    for (let i = state.bullets.length - 1; i >= 0; i--) {
+      const b = state.bullets[i];
+      if (!b.friendly) continue;
+      for (let j = state.asteroids.length - 1; j >= 0; j--) {
+        const a = state.asteroids[j];
+        if (dist2(b.x, b.y, a.x, a.y) < a.r * a.r) {
+          state.bullets.splice(i, 1);
+          state.asteroids.splice(j, 1);
+          state.score += a.size === 3 ? 20 : a.size === 2 ? 50 : 100;
+          explode(a.x, a.y, '#9ec8ff', 12);
+          if (a.size > 1) {
+            state.asteroids.push(makeAsteroid(a.x, a.y, a.size - 1));
+            state.asteroids.push(makeAsteroid(a.x, a.y, a.size - 1));
+          }
+          break;
+        }
+      }
+    }
+
+    // bullets vs ufo (friendly only)
+    if (state.ufo) {
+      for (let i = state.bullets.length - 1; i >= 0; i--) {
+        const b = state.bullets[i];
+        if (!b.friendly) continue;
+        if (dist2(b.x, b.y, state.ufo.x, state.ufo.y) < state.ufo.r * state.ufo.r) {
+          state.bullets.splice(i, 1);
+          explode(state.ufo.x, state.ufo.y, '#ff7aa2', 24);
+          state.score += 250;
+          state.ufo = null;
+          break;
+        }
+      }
+    }
+
+    // ship vs asteroids / ufo bullets / ufo
+    if (s && state.invuln <= 0) {
+      let hit = false;
+      for (const a of state.asteroids) {
+        if (dist2(s.x, s.y, a.x, a.y) < (a.r + 8) * (a.r + 8)) { hit = true; break; }
+      }
+      if (!hit && state.ufo && dist2(s.x, s.y, state.ufo.x, state.ufo.y) < (state.ufo.r + 8) * (state.ufo.r + 8)) hit = true;
+      if (!hit) {
+        for (const b of state.bullets) {
+          if (b.friendly) continue;
+          if (dist2(s.x, s.y, b.x, b.y) < 9 * 9) { hit = true; break; }
+        }
+      }
+      if (hit) {
+        explode(s.x, s.y, '#7bd3ff', 40);
+        state.ship = null;
+        state.lives -= 1;
+        state.respawning = 1.6;
+        if (state.lives < 0) {
+          state.running = false;
+          showTitle(true);
+        }
+      }
+    }
+
+    // wave clear
+    if (state.asteroids.length === 0 && state.respawning <= 0) {
+      state.wave += 1;
+      spawnWave(3 + state.wave);
+    }
+
+    // stars twinkle
+    for (const st of state.stars) st.tw += dt * st.sp;
+
+    // hud
+    scoreEl.textContent = state.score;
+    livesEl.textContent = Math.max(0, state.lives);
+    waveEl.textContent = state.wave;
+  }
+
+  // ── Draw ───────────────────────────────────────────────────────────
+  function draw() {
+    ctx.fillStyle = '#05060d';
+    ctx.fillRect(0, 0, W, H);
+
+    // stars
+    for (const st of state.stars) {
+      const tw = 0.55 + 0.45 * Math.sin(st.tw);
+      ctx.fillStyle = `rgba(180,220,255,${tw * 0.9})`;
+      ctx.beginPath();
+      ctx.arc(st.x, st.y, st.r, 0, TAU);
+      ctx.fill();
+    }
+
+    // particles
+    for (const p of state.particles) {
+      const k = 1 - p.age / p.life;
+      ctx.globalAlpha = Math.max(0, k);
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 2 * k + 0.5, 0, TAU);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // asteroids
+    ctx.lineWidth = 1.4;
+    ctx.strokeStyle = '#cde7ff';
+    for (const a of state.asteroids) {
+      ctx.save();
+      ctx.translate(a.x, a.y);
+      ctx.rotate(a.a);
+      ctx.beginPath();
+      const n = a.shape.length;
+      for (let i = 0; i < n; i++) {
+        const ang = (i / n) * TAU;
+        const r = a.r * a.shape[i];
+        const x = Math.cos(ang) * r, y = Math.sin(ang) * r;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+      ctx.shadowColor = '#4aa6ff';
+      ctx.shadowBlur = 8;
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+      ctx.restore();
+    }
+
+    // ufo
+    if (state.ufo) {
+      const u = state.ufo;
+      ctx.save();
+      ctx.translate(u.x, u.y);
+      ctx.strokeStyle = '#ff7aa2';
+      ctx.shadowColor = '#ff7aa2';
+      ctx.shadowBlur = 10;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 16, 6, 0, 0, TAU);
+      ctx.moveTo(-8, -3); ctx.lineTo(-4, -9); ctx.lineTo(4, -9); ctx.lineTo(8, -3);
+      ctx.stroke();
+      ctx.restore();
+      ctx.shadowBlur = 0;
+    }
+
+    // bullets
+    for (const b of state.bullets) {
+      ctx.fillStyle = b.friendly ? '#fff5b0' : '#ff7aa2';
+      ctx.shadowColor = ctx.fillStyle;
+      ctx.shadowBlur = 8;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, 2.2, 0, TAU);
+      ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+
+    // ship
+    const s = state.ship;
+    if (s) {
+      const flicker = state.invuln > 0 && Math.floor(state.invuln / 6) % 2 === 0;
+      if (!flicker) {
+        ctx.save();
+        ctx.translate(s.x, s.y);
+        ctx.rotate(s.a);
+        ctx.strokeStyle = '#cde7ff';
+        ctx.shadowColor = '#4aa6ff';
+        ctx.shadowBlur = 10;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(14, 0);
+        ctx.lineTo(-10, 8);
+        ctx.lineTo(-6, 0);
+        ctx.lineTo(-10, -8);
+        ctx.closePath();
+        ctx.stroke();
+        if (s.thrust && Math.random() < 0.7) {
+          ctx.beginPath();
+          ctx.moveTo(-6, 0);
+          ctx.lineTo(-14 - Math.random() * 6, 0);
+          ctx.strokeStyle = '#ffb070';
+          ctx.stroke();
+        }
+        ctx.restore();
+        ctx.shadowBlur = 0;
+      }
+    }
+  }
+
+  function showTitle(gameOver) {
+    titleEl.classList.remove('hidden');
+    titleEl.querySelector('h1').textContent = gameOver ? 'GAME OVER' : 'NEOWS';
+    const p = titleEl.querySelectorAll('p');
+    if (gameOver) {
+      p[0].textContent = `Final score: ${state.score}`;
+      p[1].textContent = `You cleared ${state.wave - 1} wave${state.wave - 1 === 1 ? '' : 's'}.`;
+      startBtn.textContent = 'AGAIN';
+    } else {
+      p[0].textContent = 'Near-Earth Objects are inbound.';
+      p[1].textContent = 'Blast them before they blast you.';
+      startBtn.textContent = 'LAUNCH';
+    }
+  }
+
+  function startGame() {
+    state.running = true;
+    state.score = 0;
+    state.lives = 3;
+    state.wave = 1;
+    state.bullets = [];
+    state.particles = [];
+    state.ufo = null;
+    state.ufoCooldown = 1800;
+    spawnShip();
+    spawnWave(4);
+    titleEl.classList.add('hidden');
+  }
+
+  startBtn.addEventListener('click', startGame);
+  startBtn.addEventListener('touchend', e => { e.preventDefault(); startGame(); }, { passive: false });
+
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
